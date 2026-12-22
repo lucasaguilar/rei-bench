@@ -5,8 +5,9 @@ set -e
 # Each task runs in its own container with the correct Python version and dependencies.
 #
 # Usage:
-#   ./run-swe-bench.sh tasks/verified-mini/ --provider ds4 --judge-model google/gemini-3.1-pro-preview --platform strix-halo
+#   ./run-swe-bench.sh tasks/verified-mini/ --provider openrouter --judge-provider openrouter --judge-model google/gemini-3.1-pro-preview --platform strix-halo
 #   ./run-swe-bench.sh tasks/verified-mini/django__django-12209.json --provider openrouter --model deepseek/deepseek-v4-flash
+#   ./run-swe-bench.sh tasks/verified-mini/ --provider openrouter --pass 2   # retry failed tasks (pass@2)
 #
 # The script:
 #   1. Iterates over task files in the given directory (or runs a single task file)
@@ -17,17 +18,103 @@ set -e
 
 TARGET="${1:?Usage: ./run-swe-bench.sh <task-file-or-dir> [extra-args...]}"
 shift
-EXTRA_ARGS="$@"
+
+PASS_COUNT=1
+EXTRA_ARGS=""
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --pass)
+      PASS_COUNT="$2"
+      shift 2
+      ;;
+    *)
+      EXTRA_ARGS="$EXTRA_ARGS $1"
+      shift
+      ;;
+  esac
+done
+# These containers are published for linux/amd64 only (no arm64 manifest exists), so
+# --platform is passed explicitly below. On x86_64 hosts it's a no-op; on Apple Silicon
+# (or arm64 Linux) Docker runs them emulated (QEMU, or Rosetta if enabled in Docker
+# Desktop's settings for much better performance) instead of erroring on a platform
+# mismatch.
 REGISTRY="ghcr.io/epoch-research/swe-bench.eval.x86_64"
 PI_BENCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Containers run as root; results written through the bind mount must be handed
+# back to the invoking user so host-side post-processing can write to them.
+HOST_UID="$(id -u)"
+HOST_GID="$(id -g)"
+
 # Create persistent bun cache volume (shared across all container runs)
-docker volume create pi-bench-bun-cache 2>/dev/null || true
+docker volume create rei-bench-bun-cache 2>/dev/null || true
+
+# The bench dir is bind-mounted with the host's node_modules, whose native addons are built for
+# macOS. A named volume shadows /pi-bench/node_modules inside the container with a linux-x64 install,
+# so the host's node_modules (used by --print-output-dir below) is never rewritten.
+docker volume create pi-bench-node-modules-linux 2>/dev/null || true
+
+# -t needs a terminal: a run launched from a script or in the background has none, and docker
+# refuses to start ("the input device is not a TTY").
+TTY_ARGS="-i"
+[ -t 0 ] && [ -t 1 ] && TTY_ARGS="-it"
+
+# Node for the harness and Pi inside the container (see the setup step below).
+NODE_VERSION="${NODE_VERSION:-v24.15.0}"
 
 # Collect env file args
 ENV_ARGS=""
 if [ -f "$PI_BENCH_DIR/.env" ]; then
-  ENV_ARGS="--env-file $PI_BENCH_DIR/.env"
+  ENV_ARGS="$ENV_ARGS --env-file $PI_BENCH_DIR/.env"
+fi
+
+# --network host (Linux) puts the container directly on the host's network namespace, so
+# 127.0.0.1-bound local model servers (LM Studio, Ollama both default to loopback-only —
+# verified against real servers: `ss -tln` showed 127.0.0.1:1234 / 127.0.0.1:11434, not
+# 0.0.0.0) are reachable as-is, with zero config. It's Linux-only (unsupported/beta on
+# Docker Desktop for Mac), so macOS instead uses --add-host=host.docker.internal:host-gateway.
+# Unlike Linux's host-gateway (a real route to the bridge IP, which can't reach
+# loopback-only ports), Docker Desktop proxies host.docker.internal through to the Mac's
+# own 127.0.0.1, so loopback-bound local servers stay reachable there without
+# reconfiguring them either. Only macOS needs the base URL pointed at that hostname —
+# and only when the user hasn't already set a custom value, so an explicit remote
+# endpoint is never clobbered.
+DOCKER_NETWORK_ARGS="--network host"
+LOCAL_PROVIDER_ENV_ARGS=""
+if [ "$(uname -s)" = "Darwin" ]; then
+  DOCKER_NETWORK_ARGS="--add-host=host.docker.internal:host-gateway"
+  # Splash serves only the names it was started with, and its app always passes the Mac's own
+  # mDNS name (--allowed-host=<name>.local), never host.docker.internal: it answers 403 to that.
+  # Mapping the Mac's name to the host lets the container call Splash by a name it accepts.
+  MAC_HOST="$(scutil --get LocalHostName 2>/dev/null | tr 'A-Z' 'a-z').local"
+  [ "$MAC_HOST" != ".local" ] && DOCKER_NETWORK_ARGS="$DOCKER_NETWORK_ARGS --add-host=${MAC_HOST}:host-gateway"
+  default_local_provider_env() {
+    local var="$1" default="$2"
+    if [ -n "${!var:-}" ]; then return; fi
+    if [ -f "$PI_BENCH_DIR/.env" ] && grep -qE "^${var}=.+" "$PI_BENCH_DIR/.env"; then return; fi
+    echo "-e ${var}=${default}"
+  }
+  LOCAL_PROVIDER_ENV_ARGS="$(default_local_provider_env LLM_STUDIO_BASE_URL 'http://host.docker.internal:1234/v1') $(default_local_provider_env OLLAMA_BASE_URL 'http://host.docker.internal:11434')"
+
+  # Laminar (telemetry) runs on the Mac host, but LMNR_BASE_URL is typically set to
+  # localhost/127.0.0.1 — which inside the container resolves to the container itself,
+  # so rei's canConnect() check fails and it silently disables tracing. Unlike the
+  # local providers above (where a user-set value is left untouched), a loopback LMNR
+  # host is *always* wrong in the container, so rewrite it to host.docker.internal.
+  # A genuinely remote endpoint (non-loopback) is left as-is.
+  lmnr_host_override() {
+    local url=""
+    [ -n "${LMNR_BASE_URL:-}" ] && url="$LMNR_BASE_URL"
+    for f in "$PI_BENCH_DIR/.env"; do
+      if [ -z "${LMNR_BASE_URL:-}" ] && [ -f "$f" ] && grep -qE '^LMNR_BASE_URL=.+' "$f"; then
+        url="$(grep -E '^LMNR_BASE_URL=' "$f" | tail -1 | cut -d= -f2-)"
+      fi
+    done
+    case "$url" in
+      *localhost*|*127.0.0.1*) echo "-e LMNR_BASE_URL=http://host.docker.internal" ;;
+    esac
+  }
+  LOCAL_PROVIDER_ENV_ARGS="$LOCAL_PROVIDER_ENV_ARGS $(lmnr_host_override)"
 fi
 
 # Collect task files
@@ -50,8 +137,44 @@ COUNT=0
 PASSED=0
 FAILED=0
 
-# Determine results directory on the host to check for cached results
-RESULTS_DIR=$(bun run src/index.ts --print-output-dir "$TARGET" $EXTRA_ARGS 2>/dev/null || true)
+VOLUME_ARGS="-v $PI_BENCH_DIR:/pi-bench:z \
+  -v pi-bench-node-modules-linux:/pi-bench/node_modules -v rei-bench-bun-cache:/root/.bun"
+
+# Installs what the harness needs into the cached volumes. Only the first run downloads anything;
+# later runs find it all cached and need no network, which is what lets the tasks run offline.
+SETUP_SCRIPT="
+  set -e
+
+  # Install bun (cached after first run via volume). Its installer is the only step that needs
+  # unzip, so unzip is installed here and not on every run: apt-get would fail offline.
+  if [ ! -f /root/.bun/bin/bun ]; then
+    echo '[SETUP] Installing bun...'
+    apt-get update -qq && apt-get install -y -qq unzip >/dev/null 2>&1
+    curl -fsSL https://bun.sh/install | bash >/dev/null 2>&1
+    echo '[SETUP] bun installed.'
+  fi
+  export PATH=/root/.bun/bin:\$PATH
+
+  # The harness runs under Node, as on the REI bench: under Bun a finished pipeline stage was never
+  # reaped there and a task hung for 20 minutes. Same runtime for both agents. Node is cached in the
+  # bun volume.
+  NODE_DIR=/root/.bun/node-$NODE_VERSION
+  if [ ! -x \$NODE_DIR/bin/node ]; then
+    echo '[SETUP] Installing Node $NODE_VERSION...'
+    mkdir -p \$NODE_DIR
+    curl -fsSL https://nodejs.org/dist/$NODE_VERSION/node-$NODE_VERSION-linux-x64.tar.gz | tar -xz -C \$NODE_DIR --strip-components=1
+  fi
+  export PATH=\$NODE_DIR/bin:\$PATH
+
+  # Install pi-bench dependencies into the linux node_modules volume
+  cd /pi-bench && bun install --frozen-lockfile 2>/dev/null || bun install 2>/dev/null
+
+"
+
+# Determine results directory on the host to check for cached results.
+# --print-output-dir emits the path last, but banners (e.g. the telemetry notice)
+# may precede it on stdout, so keep only the final line.
+RESULTS_DIR=$(node src/index.ts --print-output-dir "$TARGET" $EXTRA_ARGS 2>/dev/null | tail -1 | tr -d '\r' || true)
 
 echo "========================================================"
 echo "[INFO] SWE-bench Runner — $TOTAL tasks queued"
@@ -85,55 +208,118 @@ for task_file in "${TASK_FILES[@]}"; do
 
   REL_TASK_FILE=$(python3 -c "import os; print(os.path.relpath('$(realpath "$task_file")', '$(realpath "$PI_BENCH_DIR")'))")
 
-  # Run container and tee output to a temp file so we can extract the results dir
-  LOGFILE=$(mktemp /tmp/pi-bench-log.XXXXXX)
-  docker run --init -it --rm --network host $ENV_ARGS \
-    -v "$PI_BENCH_DIR:/pi-bench:z" \
-    -v "pi-bench-bun-cache:/root/.bun" \
-    "$IMAGE" \
-    bash -c "
-      set -e
+  for ATTEMPT in $(seq 1 $PASS_COUNT); do
+    if [ $PASS_COUNT -gt 1 ]; then
+      echo "[INFO] Starting attempt $ATTEMPT of $PASS_COUNT for $TASK_ID"
+    fi
 
-      # Install unzip + bun (cached after first run via volume)
-      if [ ! -f /root/.bun/bin/bun ]; then
-        echo '[SETUP] Installing bun...'
-        apt-get update -qq && apt-get install -y -qq unzip >/dev/null 2>&1
-        curl -fsSL https://bun.sh/install | bash >/dev/null 2>&1
-        echo '[SETUP] bun installed.'
+    # Run container and tee output to a temp file so we can extract the results dir
+    LOGFILE=$(mktemp /tmp/pi-bench-log.XXXXXX)
+    docker run --init $TTY_ARGS --rm --platform linux/amd64 $DOCKER_NETWORK_ARGS \
+      $ENV_ARGS $LOCAL_PROVIDER_ENV_ARGS \
+      $VOLUME_ARGS \
+      "$IMAGE" \
+      bash -c "
+        $SETUP_SCRIPT
+
+        # Activate the SWE-bench testbed conda environment so 'python' resolves
+        # to the correct version (e.g. Python 3.6 for Django, 3.8+ for Sphinx)
+        source /opt/miniconda3/etc/profile.d/conda.sh
+        conda activate testbed
+
+        # Run the benchmark
+        RC=0
+        node src/index.ts $REL_TASK_FILE $EXTRA_ARGS || RC=\$?
+
+        # The container runs as root, so everything it writes into the bind-mounted
+        # results dir lands root-owned and the host-side steps below (attempt renames,
+        # combine, aggregate summary) cannot touch it. Hand ownership back.
+        if [ -n '$RESULTS_DIR' ] && [ -d '/pi-bench/$RESULTS_DIR' ]; then
+          chown -R $HOST_UID:$HOST_GID '/pi-bench/$RESULTS_DIR' 2>/dev/null || true
+        fi
+
+        exit \$RC
+      " 2>&1 | tee "$LOGFILE"
+
+    EXIT_CODE=${PIPESTATUS[0]}
+
+    # Capture the results directory from container output (first occurrence only)
+    if [ -z "$RESULTS_DIR" ]; then
+      RESULTS_DIR=$(grep -m1 'Saving results to directory:' "$LOGFILE" | sed 's/.*Saving results to directory: //' | tr -d '\r' || true)
+    fi
+    rm -f "$LOGFILE"
+
+    if [ $EXIT_CODE -eq 2 ]; then
+      echo "[FATAL] Inference backend is unreachable or crashed. Aborting entire benchmark run."
+      exit 2
+    fi
+
+    # Rename the outputs for this attempt
+    if [ -n "$RESULTS_DIR" ]; then
+      mv "$RESULTS_DIR/results-${TASK_ID}.json" "$RESULTS_DIR/results-${TASK_ID}-attempt${ATTEMPT}.json" 2>/dev/null || true
+      mv "$RESULTS_DIR/transcript-${TASK_ID}.json" "$RESULTS_DIR/transcript-${TASK_ID}-attempt${ATTEMPT}.json" 2>/dev/null || true
+
+      # Check if this attempt succeeded
+      JUDGE_SCORE=$(python3 -c "import json, sys; r=json.load(open(sys.argv[1], 'r')); print(r.get('judgeScore', 0))" "$RESULTS_DIR/results-${TASK_ID}-attempt${ATTEMPT}.json" 2>/dev/null || echo "0")
+      if [ "$JUDGE_SCORE" = "1" ]; then
+        break
       fi
-      export PATH=/root/.bun/bin:\$PATH
+    fi
+  done
 
-      # Ensure unzip is available (bun cache might exist from a previous run but unzip might not be in this container)
-      which unzip >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq unzip >/dev/null 2>&1; }
+  # Combine attempts and determine pass/fail
+  python3 -c "
+import json, sys, os, shutil
+results_dir = sys.argv[1]
+task_id = sys.argv[2]
+pass_count = int(sys.argv[3])
 
-      # Install pi-bench dependencies (fast if node_modules exists from bind mount)
-      cd /pi-bench && bun install --frozen-lockfile 2>/dev/null || bun install 2>/dev/null
+attempts = []
+best_attempt = None
+succeeded_at = None
 
-      # Activate the SWE-bench testbed conda environment so 'python' resolves
-      # to the correct version (e.g. Python 3.6 for Django, 3.8+ for Sphinx)
-      source /opt/miniconda3/etc/profile.d/conda.sh
-      conda activate testbed
+for a in range(1, pass_count + 1):
+    res_path = os.path.join(results_dir, f'results-{task_id}-attempt{a}.json')
+    if os.path.exists(res_path):
+        with open(res_path, 'r') as f:
+            data = json.load(f)
+            attempts.append(data)
+            best_attempt = a
+            if data.get('judgeScore') == 1:
+                succeeded_at = a
+                break
 
-      # Run the benchmark
-      bun run src/index.ts $REL_TASK_FILE $EXTRA_ARGS
-    " 2>&1 | tee "$LOGFILE"
+if attempts:
+    final_data = attempts[-1].copy() # use the last run as base
+    final_data['attempts'] = attempts
+    final_data['succeededAtAttempt'] = succeeded_at
 
-  EXIT_CODE=${PIPESTATUS[0]}
+    with open(os.path.join(results_dir, f'results-{task_id}.json'), 'w') as f:
+        json.dump(final_data, f, indent=2)
 
-  # Capture the results directory from container output (first occurrence only)
-  if [ -z "$RESULTS_DIR" ]; then
-    RESULTS_DIR=$(grep -m1 'Saving results to directory:' "$LOGFILE" | sed 's/.*Saving results to directory: //' | tr -d '\r' || true)
+    # Copy the best transcript to standard name for legacy support
+    best_trans = os.path.join(results_dir, f'transcript-{task_id}-attempt{best_attempt}.json')
+    final_trans = os.path.join(results_dir, f'transcript-{task_id}.json')
+    if os.path.exists(best_trans):
+        shutil.copy2(best_trans, final_trans)
+" "$RESULTS_DIR" "$TASK_ID" "$PASS_COUNT"
+
+  # Count passes/fails based on the final combined file. Exit code 0 only means the
+  # harness completed, not that the judge scored it a pass, so if the results file
+  # can't be read (e.g. the results dir could not be determined), fail closed rather
+  # than trusting the exit code.
+  if [ -n "$RESULTS_DIR" ] && [ -f "$RESULTS_DIR/results-${TASK_ID}.json" ]; then
+    FINAL_SCORE=$(python3 -c "import json, sys; r=json.load(open(sys.argv[1], 'r')); print(r.get('judgeScore', 0))" "$RESULTS_DIR/results-${TASK_ID}.json" 2>/dev/null || echo "0")
+  else
+    echo "[WARN] No results file for $TASK_ID under '${RESULTS_DIR:-<unknown>}'; counting as failed."
+    FINAL_SCORE=0
   fi
-  rm -f "$LOGFILE"
 
-  if [ $EXIT_CODE -eq 0 ]; then
+  if [ "$FINAL_SCORE" = "1" ]; then
     PASSED=$((PASSED + 1))
-  elif [ $EXIT_CODE -eq 2 ]; then
-    echo "[FATAL] Inference backend is unreachable or crashed. Aborting entire benchmark run."
-    exit 2
   else
     FAILED=$((FAILED + 1))
-    echo "[WARN] Task $TASK_ID exited with code $EXIT_CODE"
+    echo "[WARN] Task $TASK_ID failed after $ATTEMPT attempts"
   fi
 done
 
@@ -152,7 +338,12 @@ if [ -n "$RESULTS_DIR" ] && [ -d "$RESULTS_DIR" ]; then
 import json, glob, os, sys
 
 results_dir = sys.argv[1]
-result_files = sorted(glob.glob(os.path.join(results_dir, 'results-*.json')))
+# Per-attempt files (results-<task>-attemptN.json) are folded into the canonical
+# results-<task>.json by the combine step, so exclude them from the aggregate.
+result_files = sorted(
+    f for f in glob.glob(os.path.join(results_dir, 'results-*.json'))
+    if '-attempt' not in os.path.basename(f)
+)
 
 if not result_files:
     print('[WARN] No result files found, skipping summary generation.')
@@ -180,12 +371,16 @@ summary = {
 }
 
 summary_path = os.path.join(results_dir, 'summary.json')
-with open(summary_path, 'w') as fh:
-    json.dump(summary, fh, indent=2)
+try:
+    with open(summary_path, 'w') as fh:
+        json.dump(summary, fh, indent=2)
+except OSError as e:
+    print(f'[WARN] Could not write {summary_path}: {e}')
+    sys.exit(0)
 
 print(f'[INFO] Aggregate summary: {passed}/{len(results)} passed ({summary[\"passRate\"]*100:.1f}%)')
 print(f'[INFO] Summary saved to {summary_path}')
-" "$RESULTS_DIR"
+" "$RESULTS_DIR" || echo "[WARN] Aggregate summary generation failed; individual results are unaffected."
 else
   echo "[WARN] Could not determine results directory for aggregate summary."
 fi
