@@ -88,6 +88,8 @@ if [ "$(uname -s)" = "Darwin" ]; then
   # Mapping the Mac's name to the host lets the container call Splash by a name it accepts.
   MAC_HOST="$(scutil --get LocalHostName 2>/dev/null | tr 'A-Z' 'a-z').local"
   [ "$MAC_HOST" != ".local" ] && DOCKER_NETWORK_ARGS="$DOCKER_NETWORK_ARGS --add-host=${MAC_HOST}:host-gateway"
+  # Without internet by default (see scripts/offline-network.sh); BENCH_ALLOW_INTERNET=1 opts out.
+  [ "${BENCH_ALLOW_INTERNET:-0}" != "1" ] && OFFLINE=1
   default_local_provider_env() {
     local var="$1" default="$2"
     if [ -n "${!var:-}" ]; then return; fi
@@ -170,6 +172,20 @@ SETUP_SCRIPT="
   cd /pi-bench && bun install --frozen-lockfile 2>/dev/null || bun install 2>/dev/null
 
 "
+
+if [ "${OFFLINE:-0}" = "1" ]; then
+  source "$PI_BENCH_DIR/scripts/offline-network.sh"
+  FIRST_ID=$(python3 -c "import json; print(json.load(open('${TASK_FILES[0]}'))['id'])")
+  FIRST_IMAGE="${REGISTRY}.${FIRST_ID}:latest"
+  echo "[INFO] Preparing the cache with internet, once, before the offline tasks..."
+  docker run --init --rm --platform linux/amd64 $VOLUME_ARGS "$FIRST_IMAGE" bash -c "$SETUP_SCRIPT" \
+    || { echo "[ERROR] Setup failed."; exit 1; }
+  start_offline_network
+  trap stop_offline_network EXIT
+  DOCKER_NETWORK_ARGS="--network $OFFLINE_NETWORK --add-host=host.docker.internal:$HOST_RELAY_IP"
+  [ "$MAC_HOST" != ".local" ] && DOCKER_NETWORK_ARGS="$DOCKER_NETWORK_ARGS --add-host=${MAC_HOST}:$HOST_RELAY_IP"
+  assert_offline "$FIRST_IMAGE" "$DOCKER_NETWORK_ARGS"
+fi
 
 # Determine results directory on the host to check for cached results.
 # --print-output-dir emits the path last, but banners (e.g. the telemetry notice)
