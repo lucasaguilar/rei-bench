@@ -33,3 +33,6 @@ swe-bench-*.json
 # OS files
 .DS_Store
 Thumbs.db
+
+# This machine's model servers (host names, keys)
+models.local.json

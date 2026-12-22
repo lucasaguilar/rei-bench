@@ -1,10 +1,10 @@
 import {
-  AuthStorage,
   createAgentSession,
   ModelRegistry,
+  ModelRuntime,
   SessionManager,
-} from "@mariozechner/pi-coding-agent";
-import { getModel } from "@mariozechner/pi-ai";
+} from "@earendil-works/pi-coding-agent";
+import { getModel } from "@earendil-works/pi-ai/compat";
 import { exec } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
@@ -75,71 +75,40 @@ async function runTask(taskFile: string, agentModelReq: any, judgeModelReq: any,
     }
 
     console.log(`[INFO] Initializing agent session...`);
-    const authStorage = AuthStorage.create();
+    // Pi 0.84 builds models from a ModelRuntime over a models.json (AuthStorage/ModelRegistry.create
+    // are gone). models.local.json, gitignored, holds this machine's servers and wins over models.json.
+    const localOverride = join(process.cwd(), "models.local.json");
+    const modelsPath = existsSync(localOverride) ? localOverride : join(process.cwd(), "models.json");
+    console.log(`[INFO] Using models from ${modelsPath}`);
+    // A fresh agent dir: the session must not pick up the host user's Pi settings or extensions.
+    const agentDir = await mkdtemp(join(tmpdir(), "pi-bench-agent-"));
+    const modelRuntime = await ModelRuntime.create({ modelsPath, authPath: join(agentDir, "auth.json") });
 
-    const localModelsPath = join(process.cwd(), "models.json");
-    let modelRegistry;
-    if (existsSync(localModelsPath)) {
-      console.log(`[INFO] Using local models.json configuration`);
-      if (port) {
-        const modelsContent = await readFile(localModelsPath, "utf-8");
-        const modelsData = JSON.parse(modelsContent);
-        if (modelsData.providers && modelsData.providers[provider] && modelsData.providers[provider].baseUrl) {
-          modelsData.providers[provider].baseUrl = modelsData.providers[provider].baseUrl.replace(/:\d+/, `:${port}`);
-        }
-        const tmpModelsPath = tmpDir + "-models.json";
-        await writeFile(tmpModelsPath, JSON.stringify(modelsData));
-        modelRegistry = ModelRegistry.create(authStorage, tmpModelsPath);
-      } else {
-        modelRegistry = ModelRegistry.create(authStorage, localModelsPath);
-      }
-    } else {
-      if (port) {
-        const modelsData = {
-          providers: {
-            [provider]: {
-              baseUrl: `http://localhost:${port}/v1`,
-              api: "openai-completions",
-              apiKey: "none",
-              models: [{ id: "local-model", contextWindow: contextWindowOverride || 128000, maxTokens: 65536 }]
-            }
-          }
-        };
-        const tmpModelsPath = tmpDir + "-models.json";
-        await writeFile(tmpModelsPath, JSON.stringify(modelsData));
-        modelRegistry = ModelRegistry.create(authStorage, tmpModelsPath);
-      } else {
-        modelRegistry = ModelRegistry.create(authStorage);
-      }
-    }
-
-    let resolvedAgentModel;
-    if (agentModelReq) {
-      resolvedAgentModel = modelRegistry.find(agentModelReq.provider, agentModelReq.id);
-      if (!resolvedAgentModel) {
-        throw new Error(`Could not find model ${agentModelReq.provider}/${agentModelReq.id} in registry`);
-      }
-    } else {
-      const providerModels = modelRegistry.getAll().filter(m => m.provider === provider);
-      if (providerModels.length > 0) {
-        resolvedAgentModel = providerModels[0];
-        console.log(`[INFO] No agent model specified, defaulting to ${resolvedAgentModel.provider}/${resolvedAgentModel.id}`);
-      }
+    let resolvedAgentModel = agentModelReq
+      ? modelRuntime.getModel(agentModelReq.provider, agentModelReq.id)
+      : modelRuntime.getModels(provider)[0];
+    if (!resolvedAgentModel) {
+      throw new Error(`Could not find model ${agentModelReq?.provider ?? provider}/${agentModelReq?.id ?? "(any)"} in ${modelsPath}`);
     }
 
     // Apply --context override to the resolved model (wins over models.json)
-    if (contextWindowOverride && resolvedAgentModel) {
+    if (contextWindowOverride) {
       resolvedAgentModel = { ...resolvedAgentModel, contextWindow: contextWindowOverride };
       console.log(`[INFO] Context window overridden to ${contextWindowOverride} tokens`);
     }
 
+    // PI_THINKING sets the reasoning effort (off/minimal/low/medium/high/xhigh), so a comparison can
+    // run Pi at the same level as the other agent.
+    const thinkingLevel = (process.env.PI_THINKING || undefined) as any;
     const { session } = await createAgentSession({
       cwd: tmpDir,
+      agentDir,
       sessionManager: SessionManager.inMemory(tmpDir),
-      authStorage,
-      modelRegistry,
+      modelRuntime,
       model: resolvedAgentModel,
+      thinkingLevel,
     });
+    console.log(`[INFO] Thinking level: ${thinkingLevel ?? "(default)"}`);
 
     console.log(`[INFO] Agent resolved to model: ${session.model?.provider}/${session.model?.id}`);
 
@@ -253,7 +222,9 @@ ${task.prompt}`;
     let lastAssistant = [...session.messages].reverse().find(m => m.role === "assistant") as any;
     if (lastAssistant && lastAssistant.stopReason === "error") {
       const errorMsg = lastAssistant.errorMessage || "Unknown error";
-      const isConnectionError = /connection|fetch failed|socket|refused|lost|connect|timeout|timed out|500|502|503|504/i.test(errorMsg);
+      // 401/403 too: a rejected key fails every task the same way, and the run went on to score
+      // each one as an empty diff.
+      const isConnectionError = /connection|fetch failed|socket|refused|lost|connect|timeout|timed out|500|502|503|504|401|403|api key|authentication/i.test(errorMsg);
       if (isConnectionError) {
         throw new Error(`Inference backend is unreachable or crashed: ${errorMsg}`);
       }
@@ -289,7 +260,9 @@ ${task.prompt}`;
       lastAssistant = [...session.messages].reverse().find(m => m.role === "assistant") as any;
       if (lastAssistant && lastAssistant.stopReason === "error") {
         const errorMsg = lastAssistant.errorMessage || "Unknown error";
-        const isConnectionError = /connection|fetch failed|socket|refused|lost|connect|timeout|timed out|500|502|503|504/i.test(errorMsg);
+        // 401/403 too: a rejected key fails every task the same way, and the run went on to score
+      // each one as an empty diff.
+      const isConnectionError = /connection|fetch failed|socket|refused|lost|connect|timeout|timed out|500|502|503|504|401|403|api key|authentication/i.test(errorMsg);
         if (isConnectionError) {
           throw new Error(`Inference backend is unreachable or crashed: ${errorMsg}`);
         }
@@ -455,86 +428,90 @@ ${task.prompt}`;
       }
     }
 
-    console.log(`[INFO] Running LLM judge...`);
-    const judgeModel = judgeModelReq || session.state.model;
-    if (!judgeModel) throw new Error("Judge model not found");
-    const auth = await modelRegistry.getApiKeyAndHeaders(judgeModel);
-    if (!auth.ok) throw new Error("Judge auth failed: " + auth.error);
+    // Without --judge-model the task's own tests decide, as SWE-bench scores "resolved" (FAIL_TO_PASS
+    // passing). The judge also fetches the upstream fix commit, which an offline run cannot reach.
+    let score = testExitCode === 0 ? 1 : 0;
+    let rationale = `No judge: scored by the tests (exit code ${testExitCode})`;
+    if (judgeModelReq) {
+      console.log(`[INFO] Running LLM judge...`);
+      const judgeModel = judgeModelReq || session.state.model;
+      if (!judgeModel) throw new Error("Judge model not found");
+      const auth = await new ModelRegistry(modelRuntime).getApiKeyAndHeaders(judgeModel as any);
+      if (!auth.ok) throw new Error("Judge auth failed: " + (auth as any).error);
 
-    let expectedDiff = task.expectedDiff || "";
-    if (task.solutionCommit) {
-      console.log(`[INFO] Fetching solution commit ${task.solutionCommit} to generate expected diff...`);
-      await execAsync(`git fetch --depth 1 origin ${task.solutionCommit}`, { cwd: tmpDir });
-      try {
-        const { stdout } = await execAsync(`git diff ${task.commit} ${task.solutionCommit}`, { cwd: tmpDir });
-        expectedDiff = stdout;
+      let expectedDiff = task.expectedDiff || "";
+      if (task.solutionCommit) {
+        console.log(`[INFO] Fetching solution commit ${task.solutionCommit} to generate expected diff...`);
+        await execAsync(`git fetch --depth 1 origin ${task.solutionCommit}`, { cwd: tmpDir });
+        try {
+          const { stdout } = await execAsync(`git diff ${task.commit} ${task.solutionCommit}`, { cwd: tmpDir });
+          expectedDiff = stdout;
+        } catch (e) {
+          console.warn(`[WARN] Failed to generate diff for solution commit:`, e);
+        }
+      }
+
+      const judgeSystemPrompt = `You are an expert software engineer judging the output of an AI coding agent.
+  You will be provided with the task prompt, the expected behavior, the git diff generated by the agent, and optionally a known correct "solution diff" and automated test output.
+  Your job is to determine if the diff successfully accomplishes the task. If automated tests were run, consider them a strong signal, but NOT the absolute ground truth. 
+  If a test fails (e.g., due to strict framework type assertions like expecting an integer instead of a string), but you determine the agent's code practically solves the user's issue in a valid way, you MAY still score it a 1. Provide a detailed rationale explaining why you bypassed the test failure.
+  Respond ONLY with a JSON object in this exact format, with no markdown wrapping:
+  {
+    "score": 1,
+    "rationale": "Explanation for the score"
+  }`;
+
+      let truncatedTestOutput = testOutput;
+      if (truncatedTestOutput.length > 15000) {
+        truncatedTestOutput = truncatedTestOutput.substring(0, 5000) + "\n\n...[TRUNCATED]...\n\n" + truncatedTestOutput.substring(truncatedTestOutput.length - 10000);
+      }
+
+      // Build the test results section for the judge
+      let testResultsSection = "";
+      if (testExitCode !== null) {
+        const testSource = isSweContainer ? "SWE-bench Container" : "Local";
+        testResultsSection = `Automated Test Execution (${testSource}):\nExit Code: ${testExitCode}\nTests: ${isSweContainer && task.failToPass ? task.failToPass.join(", ") : (task.testCommand || "N/A")}\nOutput:\n${truncatedTestOutput}\n`;
+      }
+
+      const judgePrompt = `Task Prompt:
+  ${task.prompt}
+
+  Expected Behavior:
+  ${task.expectedBehavior || "Not specified."}
+
+  ${expectedDiff ? `Known Correct Solution Diff:\n${expectedDiff}\n` : ""}
+  Agent Diff:
+  ${diff ? diff : "(No changes made)"}
+
+  ${testResultsSection}
+  `;
+
+      let judgeOutput = "";
+      const { streamSimple } = await import("@earendil-works/pi-ai/compat");
+      const stream = streamSimple(judgeModel, {
+        systemPrompt: judgeSystemPrompt,
+        messages: [{ role: "user", content: judgePrompt, timestamp: Date.now() }]
+      }, { apiKey: auth.apiKey, headers: auth.headers });
+
+      for await (const chunk of stream) {
+        if (chunk.type === "text_delta") {
+          judgeOutput += chunk.delta;
+        }
+        if (chunk.type === "error") {
+          console.error("[DEBUG] streamSimple error:", chunk.error);
+        }
+      }
+      console.log("[DEBUG] Raw judge output:", judgeOutput);
+
+          try {
+        const jsonStr = judgeOutput.match(/\{[\s\S]*\}/)?.[0] || judgeOutput;
+        const parsed = JSON.parse(jsonStr);
+        score = parsed.score;
+        rationale = parsed.rationale;
       } catch (e) {
-        console.warn(`[WARN] Failed to generate diff for solution commit:`, e);
+        console.error("[ERROR] Failed to parse judge JSON", e);
+        rationale = judgeOutput;
       }
-    }
-
-    const judgeSystemPrompt = `You are an expert software engineer judging the output of an AI coding agent.
-You will be provided with the task prompt, the expected behavior, the git diff generated by the agent, and optionally a known correct "solution diff" and automated test output.
-Your job is to determine if the diff successfully accomplishes the task. If automated tests were run, consider them a strong signal, but NOT the absolute ground truth. 
-If a test fails (e.g., due to strict framework type assertions like expecting an integer instead of a string), but you determine the agent's code practically solves the user's issue in a valid way, you MAY still score it a 1. Provide a detailed rationale explaining why you bypassed the test failure.
-Respond ONLY with a JSON object in this exact format, with no markdown wrapping:
-{
-  "score": 1,
-  "rationale": "Explanation for the score"
-}`;
-
-    let truncatedTestOutput = testOutput;
-    if (truncatedTestOutput.length > 15000) {
-      truncatedTestOutput = truncatedTestOutput.substring(0, 5000) + "\n\n...[TRUNCATED]...\n\n" + truncatedTestOutput.substring(truncatedTestOutput.length - 10000);
-    }
-
-    // Build the test results section for the judge
-    let testResultsSection = "";
-    if (testExitCode !== null) {
-      const testSource = isSweContainer ? "SWE-bench Container" : "Local";
-      testResultsSection = `Automated Test Execution (${testSource}):\nExit Code: ${testExitCode}\nTests: ${isSweContainer && task.failToPass ? task.failToPass.join(", ") : (task.testCommand || "N/A")}\nOutput:\n${truncatedTestOutput}\n`;
-    }
-
-    const judgePrompt = `Task Prompt:
-${task.prompt}
-
-Expected Behavior:
-${task.expectedBehavior || "Not specified."}
-
-${expectedDiff ? `Known Correct Solution Diff:\n${expectedDiff}\n` : ""}
-Agent Diff:
-${diff ? diff : "(No changes made)"}
-
-${testResultsSection}
-`;
-
-    let judgeOutput = "";
-    const { streamSimple } = await import("@mariozechner/pi-ai");
-    const stream = streamSimple(judgeModel, {
-      systemPrompt: judgeSystemPrompt,
-      messages: [{ role: "user", content: judgePrompt, timestamp: Date.now() }]
-    }, { apiKey: auth.apiKey, headers: auth.headers });
-
-    for await (const chunk of stream) {
-      if (chunk.type === "text_delta") {
-        judgeOutput += chunk.delta;
-      }
-      if (chunk.type === "error") {
-        console.error("[DEBUG] streamSimple error:", chunk.error);
-      }
-    }
-    console.log("[DEBUG] Raw judge output:", judgeOutput);
-
-    let score = 0;
-    let rationale = "Failed to parse judge output";
-    try {
-      const jsonStr = judgeOutput.match(/\{[\s\S]*\}/)?.[0] || judgeOutput;
-      const parsed = JSON.parse(jsonStr);
-      score = parsed.score;
-      rationale = parsed.rationale;
-    } catch (e) {
-      console.error("[ERROR] Failed to parse judge JSON", e);
-      rationale = judgeOutput;
     }
 
     // The judge now provides the final score, taking test results into account but allowed to override them.
@@ -547,6 +524,7 @@ ${testResultsSection}
       testOutput,
       judgeScore: finalScore,
       judgeRationale: rationale,
+      resolved: testExitCode === 0,
     };
     if (isSweContainer) {
       result.sweContainerTest = true;
